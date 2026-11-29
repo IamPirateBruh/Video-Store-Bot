@@ -363,6 +363,11 @@ async def start_command(client, message):
 
     user = message.from_user
 
+    logger.info(
+        "START COMMAND RECEIVED | User ID: %s",
+        user.id if user else "Unknown"
+    )
+
     if not user:
         return
 
