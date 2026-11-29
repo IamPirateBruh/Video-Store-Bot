@@ -1,6 +1,8 @@
 
 import os
 import re
+import json
+import time
 import asyncio
 import logging
 import struct
@@ -8,15 +10,13 @@ import base64
 from collections import defaultdict
 
 from pyrogram import Client, filters, idle
+from pyrogram.enums import ChatMemberStatus, ParseMode
 from pyrogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton
 )
 from pyrogram.errors import (
     UserNotParticipant,
-    PeerIdInvalid,
-    ChatAdminRequired,
-    ChannelPrivate,
     FloodWait
 )
 
@@ -34,8 +34,29 @@ API_HASH = os.environ["API_HASH"]
 MAIN_CHANNEL_ID = int(os.environ["MAIN_CHANNEL_ID"])
 BACKUP_CHANNEL_ID = int(os.environ["BACKUP_CHANNEL_ID"])
 
-FORCE_SUB_CHANNEL = os.environ["FORCE_SUB_CHANNEL"]
+# A numeric channel ID (-100...) must be an int. Pyrogram treats numeric
+# *strings* as phone numbers, so the channel could not be resolved
+# ("Peer id invalid") unless it was already in the local peer cache.
+_force_sub = os.environ["FORCE_SUB_CHANNEL"].strip()
+
+FORCE_SUB_CHANNEL = (
+    int(_force_sub)
+    if re.fullmatch(r"-?\d+", _force_sub)
+    else _force_sub
+)
+
 FORCE_SUB_URL = os.environ["FORCE_SUB_URL"]
+
+# Delivered files are deleted from the user's chat after this long.
+AUTO_DELETE_HOURS = 6
+AUTO_DELETE_SECONDS = AUTO_DELETE_HOURS * 60 * 60
+
+# Session file + pending deletions are stored here. Point DATA_DIR at a
+# persistent volume (e.g. a Railway Volume) so they survive redeploys.
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+PENDING_DELETES_FILE = os.path.join(DATA_DIR, "pending_deletes.json")
 
 ADMIN_IDS = {
     int(x.strip())
@@ -90,7 +111,8 @@ app = Client(
     "file_store_bot",
     api_id=API_ID,
     api_hash=API_HASH,
-    bot_token=BOT_TOKEN
+    bot_token=BOT_TOKEN,
+    workdir=DATA_DIR
 )
 
 
@@ -216,30 +238,34 @@ async def check_subscription(user_id):
             user_id
         )
 
-        status = str(member.status).lower()
-
-        if any(
-            role in status
-            for role in (
-                "owner",
-                "creator",
-                "administrator",
-                "member"
-            )
-        ):
-            return True
-
-        if "restricted" in status:
-            return bool(getattr(member, "is_member", False))
-
-        return False
-
-    except (UserNotParticipant, PeerIdInvalid):
+    except UserNotParticipant:
         return False
 
     except Exception as e:
-        logger.error(f"Subscription check failed: {e}")
+
+        # Not a "user has not joined" answer. Usually a setup problem
+        # (bot is not admin in the channel, wrong channel ID, ...).
+        logger.error(
+            "Subscription check failed (%s): %s",
+            type(e).__name__,
+            e
+        )
         return False
+
+    # Compare the enum itself. str(status) is "ChatMemberStatus.LEFT",
+    # which contains the word "member" and would match everyone.
+    if member.status in (
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.MEMBER
+    ):
+        return True
+
+    if member.status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, "is_member", False))
+
+    # LEFT, BANNED or anything else.
+    return False
 
 
 # ============================================================
@@ -274,8 +300,165 @@ async def request_subscription(message, token):
 
 
 # ============================================================
+# AUTO-DELETE (delivered files are removed after AUTO_DELETE_HOURS)
+# ============================================================
+
+# "chat_id:message_id" -> unix time at which the message must be deleted.
+pending_deletes = {}
+
+delete_tasks = set()
+
+
+def save_pending_deletes():
+
+    try:
+
+        temp_file = PENDING_DELETES_FILE + ".tmp"
+
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(pending_deletes, f)
+
+        os.replace(temp_file, PENDING_DELETES_FILE)
+
+    except OSError as e:
+        logger.error(f"Could not save pending deletions: {e}")
+
+
+def load_pending_deletes():
+
+    try:
+
+        with open(PENDING_DELETES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+
+        return {str(k): float(v) for k, v in data.items()}
+
+    except FileNotFoundError:
+        return {}
+
+    except (OSError, ValueError, AttributeError) as e:
+        logger.error(f"Could not read pending deletions: {e}")
+        return {}
+
+
+async def delete_later(key, chat_id, message_id, delete_at):
+
+    # On shutdown this task is cancelled here. The entry stays in the
+    # file and is picked up again on the next start.
+    await asyncio.sleep(max(0.0, delete_at - time.time()))
+
+    for attempt in range(3):
+
+        try:
+
+            await app.delete_messages(chat_id, message_id)
+
+            logger.info(
+                f"Auto-deleted message {message_id} in chat {chat_id}"
+            )
+
+            break
+
+        except FloodWait as e:
+            await asyncio.sleep(e.value + 1)
+
+        except Exception as e:
+
+            logger.warning(
+                f"Auto-delete attempt {attempt + 1} failed "
+                f"for {key}: {e}"
+            )
+
+            await asyncio.sleep(5)
+
+    pending_deletes.pop(key, None)
+    save_pending_deletes()
+
+
+def start_delete_task(key, chat_id, message_id, delete_at):
+
+    task = asyncio.get_running_loop().create_task(
+        delete_later(key, chat_id, message_id, delete_at)
+    )
+
+    # Keep a reference so the task is not garbage collected.
+    delete_tasks.add(task)
+    task.add_done_callback(delete_tasks.discard)
+
+
+def schedule_delete(chat_id, message_id):
+
+    delete_at = time.time() + AUTO_DELETE_SECONDS
+    key = f"{chat_id}:{message_id}"
+
+    pending_deletes[key] = delete_at
+    save_pending_deletes()
+
+    start_delete_task(key, chat_id, message_id, delete_at)
+
+
+def restore_pending_deletes():
+
+    restored = load_pending_deletes()
+
+    for key, delete_at in restored.items():
+
+        try:
+            chat_id, message_id = (int(x) for x in key.split(":"))
+        except ValueError:
+            continue
+
+        pending_deletes[key] = delete_at
+        start_delete_task(key, chat_id, message_id, delete_at)
+
+    if restored:
+        logger.info(f"Restored {len(restored)} pending auto-deletions")
+
+
+async def stop_delete_tasks():
+
+    tasks = list(delete_tasks)
+
+    for task in tasks:
+        task.cancel()
+
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# ============================================================
 # FILE DELIVERY
 # ============================================================
+
+def build_caption(filename):
+
+    # Only the file name and the auto-delete notice. The original
+    # caption of the stored message is replaced.
+    name = (filename or "Video")[:500]
+
+    return (
+        f"🎬 {name}\n\n"
+        f"⏳ This file will be deleted automatically in "
+        f"{AUTO_DELETE_HOURS} hours. "
+        "Please forward or save it before then."
+    )
+
+
+async def send_file_copy(user_id, channel_id, message_id):
+
+    source = await app.get_messages(channel_id, message_id)
+
+    if not source or source.empty or not (source.video or source.document):
+        raise ValueError("Stored message is missing or has no file.")
+
+    return await app.copy_message(
+        chat_id=user_id,
+        from_chat_id=channel_id,
+        message_id=message_id,
+        caption=build_caption(get_file_name(source)),
+        # File names contain _ and * which would otherwise be formatting.
+        parse_mode=ParseMode.DISABLED
+    )
+
 
 async def deliver_file(user_id, token):
 
@@ -304,53 +487,37 @@ async def deliver_file(user_id, token):
         )
         return
 
-    # First attempt: Main Channel.
-    try:
+    sent = None
 
-        await app.copy_message(
-            chat_id=user_id,
-            from_chat_id=MAIN_CHANNEL_ID,
-            message_id=main_id
-        )
+    # First attempt: Main Channel. Second attempt: Backup Channel.
+    for label, channel_id, message_id in (
+        ("Main", MAIN_CHANNEL_ID, main_id),
+        ("Backup", BACKUP_CHANNEL_ID, backup_id)
+    ):
 
-        stats["downloads"] += 1
-        user_downloads[user_id] += 1
+        try:
 
-        logger.info(
-            f"Delivered from Main Channel to {user_id}"
-        )
+            sent = await send_file_copy(
+                user_id,
+                channel_id,
+                message_id
+            )
 
-        return
+            logger.info(
+                f"Delivered from {label} Channel to {user_id}"
+            )
 
-    except Exception as main_error:
+            break
 
-        logger.warning(
-            f"Main Channel delivery failed: {main_error}"
-        )
+        except Exception as error:
 
-    # Second attempt: Backup Channel.
-    try:
+            logger.warning(
+                f"{label} Channel delivery failed: {error}"
+            )
 
-        await app.copy_message(
-            chat_id=user_id,
-            from_chat_id=BACKUP_CHANNEL_ID,
-            message_id=backup_id
-        )
+    if sent is None:
 
-        stats["downloads"] += 1
-        user_downloads[user_id] += 1
-
-        logger.info(
-            f"Delivered from Backup Channel to {user_id}"
-        )
-
-        return
-
-    except Exception as backup_error:
-
-        logger.error(
-            f"Backup Channel delivery failed: {backup_error}"
-        )
+        logger.error(f"Delivery failed for {user_id}")
 
         stats["failed"] += 1
 
@@ -358,6 +525,12 @@ async def deliver_file(user_id, token):
             user_id,
             "❌ Sorry! This file is temporarily unavailable."
         )
+        return
+
+    stats["downloads"] += 1
+    user_downloads[user_id] += 1
+
+    schedule_delete(user_id, sent.id)
 
 
 # ============================================================
@@ -614,6 +787,51 @@ async def help_command(client, message):
 # MAIN
 # ============================================================
 
+async def verify_channels():
+
+    for label, chat_id in (
+        ("Force-sub", FORCE_SUB_CHANNEL),
+        ("Main", MAIN_CHANNEL_ID),
+        ("Backup", BACKUP_CHANNEL_ID)
+    ):
+
+        try:
+
+            chat = await app.get_chat(chat_id)
+
+            logger.info(
+                f"{label} channel OK: {chat.title} ({chat.id})"
+            )
+
+        except Exception as e:
+
+            logger.error(
+                f"{label} channel NOT reachable "
+                f"({type(e).__name__}): {e}"
+            )
+
+    # The bot must be an admin of the force-sub channel to see members.
+    try:
+
+        me = await app.get_chat_member(FORCE_SUB_CHANNEL, "me")
+
+        if me.status not in (
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER
+        ):
+            logger.error(
+                "Bot is NOT an admin of the force-sub channel, "
+                "so it cannot verify members."
+            )
+
+    except Exception as e:
+
+        logger.error(
+            "Could not check the bot's status in the force-sub channel "
+            f"({type(e).__name__}): {e}"
+        )
+
+
 async def main():
 
     global BOT_USERNAME
@@ -630,11 +848,17 @@ async def main():
         f"Bot started successfully: @{BOT_USERNAME}"
     )
 
+    await verify_channels()
+
+    restore_pending_deletes()
+
     logger.info("Database: Disabled")
     logger.info("Encryption: AES-256-GCM")
     logger.info("Storage: Telegram Main + Backup Channels")
 
     await idle()
+
+    await stop_delete_tasks()
 
     await app.stop()
 
