@@ -3,8 +3,12 @@ import os
 
 def get_env(name):
     value = os.getenv(name)
+
     if not value:
-        raise ValueError(f"Missing environment variable: {name}")
+        raise ValueError(
+            f"Missing environment variable: {name}"
+        )
+
     return value
 
 
@@ -14,10 +18,21 @@ BOT_TOKEN = get_env("BOT_TOKEN")
 
 MAIN_CHANNEL_ID = int(get_env("MAIN_CHANNEL_ID"))
 BACKUP_CHANNEL_ID = int(get_env("BACKUP_CHANNEL_ID"))
-DATABASE_CHANNEL_ID = int(get_env("DATABASE_CHANNEL_ID"))
 
 FORCE_SUB_CHANNEL = get_env("FORCE_SUB_CHANNEL")
 FORCE_SUB_URL = get_env("FORCE_SUB_URL")
+
+MONGODB_URI = get_env("MONGODB_URI")
+
+MONGODB_DATABASE = os.getenv(
+    "MONGODB_DATABASE",
+    "video_store"
+)
+
+MONGODB_COLLECTION = os.getenv(
+    "MONGODB_COLLECTION",
+    "files"
+)
 
 ADMIN_IDS = {
     int(user_id.strip())
