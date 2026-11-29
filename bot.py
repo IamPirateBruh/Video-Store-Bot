@@ -80,6 +80,12 @@ user_downloads = defaultdict(int)
 # PYROGRAM CLIENT
 # ============================================================
 
+# Pyrogram captures the current event loop when the Client is created.
+# Create and set our own loop first, and run main() on this same loop below
+# (asyncio.run() would start a different loop and handlers would never run).
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 app = Client(
     "file_store_bot",
     api_id=API_ID,
@@ -637,4 +643,4 @@ async def main():
 
 if __name__ == "__main__":
 
-    asyncio.run(main())
+    loop.run_until_complete(main())
