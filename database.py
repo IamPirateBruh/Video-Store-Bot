@@ -1,85 +1,115 @@
-import json
+import secrets
+from datetime import datetime, timezone
 
-from config import DATABASE_CHANNEL_ID
+from pymongo import AsyncMongoClient
+
+from config import (
+    MONGODB_URI,
+    MONGODB_DATABASE,
+    MONGODB_COLLECTION
+)
+
+
+client = None
+collection = None
+
+
+async def connect_database():
+    global client, collection
+
+    client = AsyncMongoClient(
+        MONGODB_URI,
+        serverSelectionTimeoutMS=10000,
+        appname="VideoStoreBot"
+    )
+
+    await client.admin.command("ping")
+
+    database = client[MONGODB_DATABASE]
+
+    collection = database[MONGODB_COLLECTION]
+
+    await collection.create_index("file_name")
+
+    print("MongoDB connected successfully!")
+
+
+async def close_database():
+    global client
+
+    if client:
+        await client.close()
+        client = None
 
 
 async def save_file(
-    app,
     file_name,
     main_message_id,
     backup_message_id,
     file_size=None
 ):
+    file_id = secrets.token_urlsafe(12)
+
     data = {
+        "_id": file_id,
         "file_name": file_name,
         "main_message_id": main_message_id,
         "backup_message_id": backup_message_id,
-        "file_size": file_size
+        "file_size": file_size,
+        "created_at": datetime.now(timezone.utc)
     }
 
-    message = await app.send_message(
-        DATABASE_CHANNEL_ID,
-        json.dumps(data, ensure_ascii=False)
-    )
+    await collection.insert_one(data)
 
-    # Database Channel message ID is the unique File ID.
-    return message.id
+    return file_id
 
 
-async def get_file(app, file_id):
-    try:
-        message = await app.get_messages(
-            DATABASE_CHANNEL_ID,
-            int(file_id)
-        )
+async def get_file(file_id):
 
-        if not message or not message.text:
-            return None
+    data = await collection.find_one({
+        "_id": file_id
+    })
 
-        data = json.loads(message.text)
-
-        if not data.get("main_message_id"):
-            return None
-
-        data["file_id"] = int(file_id)
-
-        return data
-
-    except (ValueError, TypeError):
+    if not data:
         return None
 
+    data["file_id"] = data.pop("_id")
 
-async def update_file(app, file_id, data):
-    await app.edit_message_text(
-        DATABASE_CHANNEL_ID,
-        int(file_id),
-        json.dumps(data, ensure_ascii=False)
+    return data
+
+
+async def update_file(file_id, data):
+
+    allowed_fields = {
+        "file_name",
+        "main_message_id",
+        "backup_message_id",
+        "file_size"
+    }
+
+    update_data = {
+        key: value
+        for key, value in data.items()
+        if key in allowed_fields
+    }
+
+    result = await collection.update_one(
+        {"_id": file_id},
+        {"$set": update_data}
     )
 
-
-async def delete_file(app, file_id):
-    await app.delete_messages(
-        DATABASE_CHANNEL_ID,
-        int(file_id)
-    )
+    return result.modified_count > 0 or result.matched_count > 0
 
 
-async def get_total_files(app):
-    total = 0
+async def delete_file(file_id):
 
-    async for message in app.get_chat_history(
-        DATABASE_CHANNEL_ID
-    ):
-        if not message.text:
-            continue
+    result = await collection.delete_one({
+        "_id": file_id
+    })
 
-        try:
-            data = json.loads(message.text)
+    return result.deleted_count > 0
 
-            if data.get("main_message_id"):
-                total += 1
 
-        except (ValueError, TypeError):
-            continue
+async def get_total_files():
 
-    return total
+    return await collection.count_documents({})
