@@ -1,2 +1,3 @@
 pyrofork
 tgcrypto
+pymongo[srv]>=4.13,<5
