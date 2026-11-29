@@ -1,6 +1,8 @@
+import asyncio
 import logging
+import re
 
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.types import (
     InlineKeyboardMarkup,
@@ -14,13 +16,14 @@ from config import (
     BOT_TOKEN,
     MAIN_CHANNEL_ID,
     BACKUP_CHANNEL_ID,
-    DATABASE_CHANNEL_ID,
     FORCE_SUB_CHANNEL,
     FORCE_SUB_URL,
     ADMIN_IDS
 )
 
 from database import (
+    connect_database,
+    close_database,
     save_file,
     get_file,
     delete_file,
@@ -37,6 +40,10 @@ from storage import (
 )
 
 
+# -------------------------
+# LOGGING
+# -------------------------
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
@@ -45,12 +52,30 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# -------------------------
+# BOT CLIENT
+# -------------------------
+
 app = Client(
     "VideoStoreBot",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN
 )
+
+
+# -------------------------
+# FILE ID VALIDATION
+# -------------------------
+
+def valid_file_id(file_id):
+
+    return bool(
+        re.fullmatch(
+            r"[A-Za-z0-9_-]{16}",
+            file_id
+        )
+    )
 
 
 # -------------------------
@@ -82,9 +107,13 @@ async def check_subscription(user_id):
         ):
             return True
 
-        return bool(
-            getattr(member, "is_member", False)
-        )
+        if member.status == ChatMemberStatus.RESTRICTED:
+
+            return bool(
+                getattr(member, "is_member", False)
+            )
+
+        return False
 
     except RPCError as error:
 
@@ -185,7 +214,7 @@ async def start_handler(client, message):
 
     file_id = message.command[1]
 
-    if not file_id.isdigit():
+    if not valid_file_id(file_id):
 
         await message.reply_text(
             "වලංගු නොවන වීඩියෝ සබැඳියක්."
@@ -193,10 +222,7 @@ async def start_handler(client, message):
 
         return
 
-    file_data = await get_file(
-        app,
-        file_id
-    )
+    file_data = await get_file(file_id)
 
     if not file_data:
 
@@ -208,7 +234,8 @@ async def start_handler(client, message):
 
     user_id = message.from_user.id
 
-    # Admins can access without force subscription.
+    # Admins bypass force subscription.
+
     if not is_admin(user_id):
 
         subscribed = await check_subscription(
@@ -242,7 +269,9 @@ async def start_handler(client, message):
 # -------------------------
 
 @app.on_callback_query(
-    filters.regex(r"^retry:(\d+)$")
+    filters.regex(
+        r"^retry:([A-Za-z0-9_-]{16})$"
+    )
 )
 async def retry_subscription(client, callback):
 
@@ -266,10 +295,7 @@ async def retry_subscription(client, callback):
 
         return
 
-    file_data = await get_file(
-        app,
-        file_id
-    )
+    file_data = await get_file(file_id)
 
     if not file_data:
 
@@ -318,7 +344,6 @@ async def retry_subscription(client, callback):
 async def upload_handler(client, message):
 
     if not message.from_user:
-
         return
 
     user_id = message.from_user.id
@@ -344,9 +369,11 @@ async def upload_handler(client, message):
     file_name = video_info["file_name"]
 
     status = await message.reply_text(
+
         f"📥 වීඩියෝව ලැබුණා!\n\n"
         f"📁 `{file_name}`\n\n"
         "⏳ Main Store වෙත යවමින්..."
+
     )
 
     # STEP 1 - MAIN STORE
@@ -375,8 +402,10 @@ async def upload_handler(client, message):
     # STEP 2 - BACKUP STORE
 
     await status.edit_text(
+
         "✅ Main Store සාර්ථකයි.\n\n"
         "⏳ Backup Store වෙත යවමින්..."
+
     )
 
     backup_message = None
@@ -396,13 +425,11 @@ async def upload_handler(client, message):
             error
         )
 
-    # STEP 3 - DATABASE
+    # STEP 3 - MONGODB
 
     try:
 
         file_id = await save_file(
-
-            app,
 
             file_name,
 
@@ -414,17 +441,19 @@ async def upload_handler(client, message):
 
         )
 
-    except RPCError as error:
+    except Exception as error:
 
         logger.exception(
-            "Database write failed: %s",
+            "MongoDB write failed: %s",
             error
         )
 
         await status.edit_text(
-            "⚠️ වීඩියෝව ගබඩා කළ නමුත් Database එකට "
-            "තොරතුරු ඇතුළත් කිරීමට නොහැකි වුණා.\n"
+
+            "⚠️ වීඩියෝව Telegram Store තුළ ගබඩා කළා.\n"
+            "නමුත් MongoDB එකට තොරතුරු ඇතුළත් කිරීමට නොහැකි වුණා.\n\n"
             "පරිපාලක පරීක්ෂාවක් අවශ්‍යයි."
+
         )
 
         return
@@ -451,7 +480,7 @@ async def upload_handler(client, message):
 
         f"{backup_status}\n"
 
-        "🟢 Database: සාර්ථකයි\n\n"
+        "🟢 MongoDB: සාර්ථකයි\n\n"
 
         "🔗 ඔබගේ වීඩියෝ සබැඳිය:\n"
 
@@ -474,18 +503,30 @@ async def stats_handler(client, message):
     if not message.from_user or not is_admin(
         message.from_user.id
     ):
-
         return
 
-    total = await get_total_files(app)
+    try:
 
-    await message.reply_text(
+        total = await get_total_files()
 
-        "📊 File Store Statistics\n\n"
+        await message.reply_text(
 
-        f"📁 Total Videos: {total}"
+            "📊 File Store Statistics\n\n"
 
-    )
+            f"📁 Total Videos: {total}"
+
+        )
+
+    except Exception as error:
+
+        logger.exception(
+            "Statistics error: %s",
+            error
+        )
+
+        await message.reply_text(
+            "MongoDB වෙතින් සංඛ්‍යාලේඛන ලබාගැනීමට නොහැකි වුණා."
+        )
 
 
 # -------------------------
@@ -500,7 +541,6 @@ async def repair_handler(client, message):
     if not message.from_user or not is_admin(
         message.from_user.id
     ):
-
         return
 
     if len(message.command) != 2:
@@ -513,7 +553,7 @@ async def repair_handler(client, message):
 
     file_id = message.command[1]
 
-    if not file_id.isdigit():
+    if not valid_file_id(file_id):
 
         await message.reply_text(
             "වලංගු File ID එකක් ලබාදෙන්න."
@@ -521,7 +561,7 @@ async def repair_handler(client, message):
 
         return
 
-    data = await get_file(app, file_id)
+    data = await get_file(file_id)
 
     if not data:
 
@@ -551,24 +591,23 @@ async def repair_handler(client, message):
 
         )
 
-        data["backup_message_id"] = copied.id
+        await update_file(file_id, {
 
-        await update_file(
-            app,
-            file_id,
-            {
-                "file_name": data["file_name"],
-                "main_message_id": data["main_message_id"],
-                "backup_message_id": copied.id,
-                "file_size": data.get("file_size")
-            }
-        )
+            "file_name": data["file_name"],
+
+            "main_message_id": data["main_message_id"],
+
+            "backup_message_id": copied.id,
+
+            "file_size": data.get("file_size")
+
+        })
 
         await message.reply_text(
             "✅ Backup පිටපත සාර්ථකව සකස් කළා."
         )
 
-    except RPCError as error:
+    except Exception as error:
 
         logger.exception(
             "Backup repair failed: %s",
@@ -592,7 +631,6 @@ async def delete_handler(client, message):
     if not message.from_user or not is_admin(
         message.from_user.id
     ):
-
         return
 
     if len(message.command) != 2:
@@ -605,7 +643,7 @@ async def delete_handler(client, message):
 
     file_id = message.command[1]
 
-    if not file_id.isdigit():
+    if not valid_file_id(file_id):
 
         await message.reply_text(
             "වලංගු File ID එකක් ලබාදෙන්න."
@@ -613,10 +651,7 @@ async def delete_handler(client, message):
 
         return
 
-    data = await get_file(
-        app,
-        file_id
-    )
+    data = await get_file(file_id)
 
     if not data:
 
@@ -633,29 +668,72 @@ async def delete_handler(client, message):
 
     try:
 
-        await delete_file(
-            app,
-            file_id
-        )
+        deleted = await delete_file(file_id)
 
-        await message.reply_text(
-            "✅ ගොනුව සහ එහි ගබඩා තොරතුරු ඉවත් කළා."
-        )
+        if deleted:
 
-    except RPCError:
+            await message.reply_text(
+                "✅ ගොනුව සහ එහි MongoDB තොරතුරු ඉවත් කළා."
+            )
+
+        else:
+
+            await message.reply_text(
+                "⚠️ MongoDB තොරතුරු ඉවත් කිරීම තහවුරු කළ නොහැකියි."
+            )
+
+    except Exception as error:
+
+        logger.exception(
+            "MongoDB delete failed: %s",
+            error
+        )
 
         await message.reply_text(
             "ගොනු පිටපත් ඉවත් කළා. "
-            "නමුත් Database පණිවිඩය ඉවත් කිරීමට නොහැකි වුණා."
+            "නමුත් MongoDB තොරතුරු ඉවත් කිරීමට නොහැකි වුණා."
         )
 
 
 # -------------------------
-# RUN BOT
+# MAIN APPLICATION
 # -------------------------
+
+async def main():
+
+    logger.info(
+        "Video Store Bot is starting..."
+    )
+
+    await connect_database()
+
+    started = False
+
+    try:
+
+        await app.start()
+
+        started = True
+
+        logger.info(
+            "Video Store Bot started successfully!"
+        )
+
+        await idle()
+
+    finally:
+
+        if started:
+
+            await app.stop()
+
+        await close_database()
+
+        logger.info(
+            "Video Store Bot stopped."
+        )
+
 
 if __name__ == "__main__":
 
-    logger.info("Video Store Bot is starting...")
-
-    app.run()
+    asyncio.run(main())
