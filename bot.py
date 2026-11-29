@@ -1,95 +1,205 @@
+
+import os
+import re
 import asyncio
 import logging
-import re
+import struct
+import base64
+from collections import defaultdict
 
 from pyrogram import Client, filters, idle
-from pyrogram.enums import ChatMemberStatus
 from pyrogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton
 )
-from pyrogram.errors import RPCError
-
-from config import (
-    API_ID,
-    API_HASH,
-    BOT_TOKEN,
-    MAIN_CHANNEL_ID,
-    BACKUP_CHANNEL_ID,
-    FORCE_SUB_CHANNEL,
-    FORCE_SUB_URL,
-    ADMIN_IDS
+from pyrogram.errors import (
+    UserNotParticipant,
+    PeerIdInvalid,
+    ChatAdminRequired,
+    ChannelPrivate,
+    FloodWait
 )
 
-from database import (
-    connect_database,
-    close_database,
-    save_file,
-    get_file,
-    delete_file,
-    get_total_files,
-    update_file
-)
-
-from storage import (
-    get_video_info,
-    upload_to_main,
-    upload_to_backup,
-    send_video_to_user,
-    delete_video
-)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
-# -------------------------
-# LOGGING
-# -------------------------
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+
+MAIN_CHANNEL_ID = int(os.environ["MAIN_CHANNEL_ID"])
+BACKUP_CHANNEL_ID = int(os.environ["BACKUP_CHANNEL_ID"])
+
+FORCE_SUB_CHANNEL = os.environ["FORCE_SUB_CHANNEL"]
+FORCE_SUB_URL = os.environ["FORCE_SUB_URL"]
+
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.environ["ADMIN_IDS"].split(",")
+    if x.strip()
+}
+
+# Exactly 32 bytes represented by 64 hexadecimal characters.
+ENCRYPTION_KEY = bytes.fromhex(os.environ["ENCRYPTION_KEY"])
+
+if len(ENCRYPTION_KEY) != 32:
+    raise ValueError("ENCRYPTION_KEY must be exactly 32 bytes.")
+
+AES = AESGCM(ENCRYPTION_KEY)
+
+AAD = b"telegram-file-store:v1"
+
+BOT_USERNAME = None
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("FileStoreBot")
 
 
-# -------------------------
-# BOT CLIENT
-# -------------------------
+# ============================================================
+# RUNTIME STATISTICS (NO DATABASE)
+# ============================================================
+
+stats = {
+    "uploads": 0,
+    "downloads": 0,
+    "failed": 0
+}
+
+user_downloads = defaultdict(int)
+
+
+# ============================================================
+# PYROGRAM CLIENT
+# ============================================================
 
 app = Client(
-    "VideoStoreBot",
+    "file_store_bot",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN
 )
 
 
-# -------------------------
-# FILE ID VALIDATION
-# -------------------------
-
-def valid_file_id(file_id):
-
-    return bool(
-        re.fullmatch(
-            r"[A-Za-z0-9_-]{16}",
-            file_id
-        )
-    )
-
-
-# -------------------------
+# ============================================================
 # ADMIN CHECK
-# -------------------------
+# ============================================================
 
 def is_admin(user_id):
-
     return user_id in ADMIN_IDS
 
 
-# -------------------------
+# ============================================================
+# AES-256-GCM ENCRYPTION
+# ============================================================
+
+def encrypt_file_ids(main_message_id, backup_message_id):
+
+    # Two Telegram message IDs = 8 bytes.
+    plaintext = struct.pack(
+        ">II",
+        main_message_id,
+        backup_message_id
+    )
+
+    # Random 12-byte nonce.
+    nonce = os.urandom(12)
+
+    encrypted = AES.encrypt(
+        nonce,
+        plaintext,
+        AAD
+    )
+
+    # Nonce + encrypted data + authentication tag.
+    token_bytes = nonce + encrypted
+
+    # URL-safe Base64 without padding.
+    token = base64.urlsafe_b64encode(
+        token_bytes
+    ).decode().rstrip("=")
+
+    if len(token) > 64:
+        raise ValueError("Telegram deep-link payload exceeds 64 characters.")
+
+    return token
+
+
+# ============================================================
+# AES-256-GCM DECRYPTION
+# ============================================================
+
+def decrypt_file_ids(token):
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{48}", token):
+        raise ValueError("Invalid file token.")
+
+    padding = "=" * (-len(token) % 4)
+
+    raw = base64.urlsafe_b64decode(
+        token + padding
+    )
+
+    if len(raw) != 36:
+        raise ValueError("Invalid encrypted data length.")
+
+    nonce = raw[:12]
+    encrypted = raw[12:]
+
+    plaintext = AES.decrypt(
+        nonce,
+        encrypted,
+        AAD
+    )
+
+    if len(plaintext) != 8:
+        raise ValueError("Invalid decrypted data.")
+
+    main_id, backup_id = struct.unpack(
+        ">II",
+        plaintext
+    )
+
+    if main_id <= 0 or backup_id <= 0:
+        raise ValueError("Invalid message IDs.")
+
+    return main_id, backup_id
+
+
+# ============================================================
+# FILE VALIDATION
+# ============================================================
+
+def get_file_name(message):
+
+    if message.document:
+        return message.document.file_name or ""
+
+    if message.video:
+        return message.video.file_name or ""
+
+    return ""
+
+
+def is_valid_file(message):
+
+    filename = get_file_name(message)
+
+    extension = os.path.splitext(filename)[1].lower()
+
+    return extension in (".mp4", ".mkv")
+
+
+# ============================================================
 # FORCE SUBSCRIPTION
-# -------------------------
+# ============================================================
 
 async def check_subscription(user_id):
 
@@ -100,638 +210,424 @@ async def check_subscription(user_id):
             user_id
         )
 
-        if member.status in (
-            ChatMemberStatus.OWNER,
-            ChatMemberStatus.ADMINISTRATOR,
-            ChatMemberStatus.MEMBER
+        status = str(member.status).lower()
+
+        if any(
+            role in status
+            for role in (
+                "owner",
+                "creator",
+                "administrator",
+                "member"
+            )
         ):
             return True
 
-        if member.status == ChatMemberStatus.RESTRICTED:
-
-            return bool(
-                getattr(member, "is_member", False)
-            )
+        if "restricted" in status:
+            return bool(getattr(member, "is_member", False))
 
         return False
 
-    except RPCError as error:
+    except (UserNotParticipant, PeerIdInvalid):
+        return False
 
-        logger.error(
-            "Subscription check failed: %s",
-            error
-        )
-
+    except Exception as e:
+        logger.error(f"Subscription check failed: {e}")
         return False
 
 
-def force_sub_buttons(file_id):
+# ============================================================
+# FORCE SUB BUTTONS
+# ============================================================
+
+def force_sub_keyboard(token):
 
     return InlineKeyboardMarkup([
-
         [
             InlineKeyboardButton(
-                "📢 Join Channel",
+                "Join Channel",
                 url=FORCE_SUB_URL
             )
         ],
-
         [
             InlineKeyboardButton(
-                "🔄 Try Again",
-                callback_data=f"retry:{file_id}"
+                "Try Again",
+                callback_data=f"check_sub:{token}"
             )
         ]
-
     ])
 
 
-async def show_force_sub(message, file_id):
+async def request_subscription(message, token):
 
     await message.reply_text(
-
-        "මෙම වීඩියෝව ලබාගැනීමට පෙර "
-        "අපගේ නිල චැනලයට සම්බන්ධ වන්න.\n\n"
-        "චැනලයට සම්බන්ධ වූ පසු Try Again ඔබන්න.",
-
-        reply_markup=force_sub_buttons(file_id)
-
+        "🔒 To access this file, please join our channel first.\n\n"
+        "After joining, press the Try Again button.",
+        reply_markup=force_sub_keyboard(token)
     )
 
 
-# -------------------------
-# GENERATE LINK
-# -------------------------
+# ============================================================
+# FILE DELIVERY
+# ============================================================
 
-async def generate_link(file_id):
+async def deliver_file(user_id, token):
 
-    bot = await app.get_me()
+    try:
 
-    return (
-        f"https://t.me/{bot.username}"
-        f"?start={file_id}"
-    )
+        main_id, backup_id = decrypt_file_ids(token)
 
+    except Exception:
+        logger.warning("Invalid or modified file token.")
+        stats["failed"] += 1
 
-# -------------------------
-# START COMMAND
-# -------------------------
-
-@app.on_message(
-    filters.private & filters.command("start")
-)
-async def start_handler(client, message):
-
-    if len(message.command) < 2:
-
-        if message.from_user and is_admin(
-            message.from_user.id
-        ):
-
-            await message.reply_text(
-
-                "ආයුබෝවන්! Video Store Bot වෙත සාදරයෙන් පිළිගනිමු.\n\n"
-
-                "📤 වීඩියෝවක් උඩුගත කිරීමට එය මෙතැනට යවන්න.\n\n"
-
-                "/stats - ගොනු සංඛ්‍යාලේඛන\n"
-                "/repair FILE_ID - Backup නැවත සකස් කිරීම\n"
-                "/delete FILE_ID - ගොනුව ඉවත් කිරීම"
-
-            )
-
-        else:
-
-            await message.reply_text(
-
-                "ආයුබෝවන්!\n\n"
-                "වීඩියෝවක් ලබාගැනීමට ඔබට ලැබුණු "
-                "වීඩියෝ සබැඳිය විවෘත කරන්න."
-
-            )
-
+        await app.send_message(
+            user_id,
+            "❌ Invalid or expired file link."
+        )
         return
 
-    file_id = message.command[1]
-
-    if not valid_file_id(file_id):
-
-        await message.reply_text(
-            "වලංගු නොවන වීඩියෝ සබැඳියක්."
-        )
-
-        return
-
-    file_data = await get_file(file_id)
-
-    if not file_data:
-
-        await message.reply_text(
-            "මෙම වීඩියෝව සොයාගැනීමට නොහැකියි."
-        )
-
-        return
-
-    user_id = message.from_user.id
-
-    # Admins bypass force subscription.
-
-    if not is_admin(user_id):
-
-        subscribed = await check_subscription(
-            user_id
-        )
-
-        if not subscribed:
-
-            await show_force_sub(
-                message,
-                file_id
-            )
-
-            return
-
-    success = await send_video_to_user(
-        app,
-        user_id,
-        file_data
-    )
-
-    if not success:
-
-        await message.reply_text(
-            "කණගාටුයි. මේ මොහොතේ වීඩියෝව ලබාදීමට නොහැකියි."
-        )
-
-
-# -------------------------
-# TRY AGAIN BUTTON
-# -------------------------
-
-@app.on_callback_query(
-    filters.regex(
-        r"^retry:([A-Za-z0-9_-]{16})$"
-    )
-)
-async def retry_subscription(client, callback):
-
-    user_id = callback.from_user.id
-
-    file_id = callback.data.split(":", 1)[1]
-
-    subscribed = await check_subscription(
-        user_id
-    )
+    subscribed = await check_subscription(user_id)
 
     if not subscribed:
 
-        await callback.answer(
-
-            "ඔබ තවමත් චැනලයට සම්බන්ධ වී නැහැ.",
-
-            show_alert=True
-
+        await app.send_message(
+            user_id,
+            "🔒 Please join our channel to access this file.",
+            reply_markup=force_sub_keyboard(token)
         )
-
         return
 
-    file_data = await get_file(file_id)
-
-    if not file_data:
-
-        await callback.answer(
-            "වීඩියෝව සොයාගැනීමට නොහැකියි.",
-            show_alert=True
-        )
-
-        return
-
-    await callback.answer(
-        "සාමාජිකත්වය තහවුරු කළා!"
-    )
-
+    # First attempt: Main Channel.
     try:
 
-        await callback.message.edit_text(
-            "✅ සාමාජිකත්වය තහවුරු කළා. වීඩියෝව එවමින්..."
+        await app.copy_message(
+            chat_id=user_id,
+            from_chat_id=MAIN_CHANNEL_ID,
+            message_id=main_id
         )
 
-    except RPCError:
-        pass
+        stats["downloads"] += 1
+        user_downloads[user_id] += 1
 
-    success = await send_video_to_user(
-        app,
-        user_id,
-        file_data
+        logger.info(
+            f"Delivered from Main Channel to {user_id}"
+        )
+
+        return
+
+    except Exception as main_error:
+
+        logger.warning(
+            f"Main Channel delivery failed: {main_error}"
+        )
+
+    # Second attempt: Backup Channel.
+    try:
+
+        await app.copy_message(
+            chat_id=user_id,
+            from_chat_id=BACKUP_CHANNEL_ID,
+            message_id=backup_id
+        )
+
+        stats["downloads"] += 1
+        user_downloads[user_id] += 1
+
+        logger.info(
+            f"Delivered from Backup Channel to {user_id}"
+        )
+
+        return
+
+    except Exception as backup_error:
+
+        logger.error(
+            f"Backup Channel delivery failed: {backup_error}"
+        )
+
+        stats["failed"] += 1
+
+        await app.send_message(
+            user_id,
+            "❌ Sorry! This file is temporarily unavailable."
+        )
+
+
+# ============================================================
+# START COMMAND
+# ============================================================
+
+@app.on_message(filters.private & filters.command("start"))
+async def start_command(client, message):
+
+    user = message.from_user
+
+    if not user:
+        return
+
+    args = message.command
+
+    # Deep link request.
+    if len(args) > 1:
+
+        token = args[1]
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]{48}", token):
+
+            await message.reply_text(
+                "❌ Invalid file link."
+            )
+            return
+
+        if not await check_subscription(user.id):
+
+            await request_subscription(
+                message,
+                token
+            )
+            return
+
+        await deliver_file(
+            user.id,
+            token
+        )
+
+        return
+
+    # Normal start.
+    await message.reply_text(
+        f"👋 Hello {user.first_name}!\n\n"
+        "Welcome to our File Store Bot.\n\n"
+        "Send a valid file link to receive your file."
     )
 
-    if not success:
 
-        await callback.message.reply_text(
-            "වීඩියෝව ලබාදීමට නොහැකියි. පසුව නැවත උත්සාහ කරන්න."
+# ============================================================
+# FORCE SUB RETRY CALLBACK
+# ============================================================
+
+@app.on_callback_query(filters.regex(r"^check_sub:"))
+async def subscription_callback(client, query):
+
+    token = query.data.split(":", 1)[1]
+
+    await query.answer()
+
+    if not await check_subscription(query.from_user.id):
+
+        await query.message.reply_text(
+            "❌ You haven't joined the channel yet.\n"
+            "Please join and try again.",
+            reply_markup=force_sub_keyboard(token)
         )
 
+        return
 
-# -------------------------
-# ADMIN VIDEO UPLOAD
-# -------------------------
+    await query.message.reply_text(
+        "✅ Subscription verified!\n"
+        "Your file is being prepared..."
+    )
+
+    await deliver_file(
+        query.from_user.id,
+        token
+    )
+
+
+# ============================================================
+# ADMIN FILE UPLOAD HANDLER
+# ============================================================
 
 @app.on_message(
-    filters.private & (
-        filters.video | filters.document
-    )
+    filters.private &
+    (filters.video | filters.document)
 )
 async def upload_handler(client, message):
 
-    if not message.from_user:
+    user = message.from_user
+
+    if not user:
         return
 
-    user_id = message.from_user.id
-
-    if not is_admin(user_id):
+    # Admin authorization.
+    if not is_admin(user.id):
 
         await message.reply_text(
-            "⛔ වීඩියෝ උඩුගත කිරීමට ඔබට අවසර නැහැ."
+            "⛔ You are not authorized to upload files."
         )
-
         return
 
-    video_info = get_video_info(message)
-
-    if not video_info:
+    # Validate extension.
+    if not is_valid_file(message):
 
         await message.reply_text(
-            "❌ අවසර ඇත්තේ .mp4 සහ .mkv වීඩියෝ සඳහා පමණයි."
+            "❌ Unsupported file format.\n\n"
+            "Only MP4 and MKV files are accepted."
         )
-
         return
 
-    file_name = video_info["file_name"]
+    filename = get_file_name(message)
 
-    status = await message.reply_text(
-
-        f"📥 වීඩියෝව ලැබුණා!\n\n"
-        f"📁 `{file_name}`\n\n"
-        "⏳ Main Store වෙත යවමින්..."
-
+    status_message = await message.reply_text(
+        "⏳ Uploading to Main Channel..."
     )
 
-    # STEP 1 - MAIN STORE
+    main_message = None
 
     try:
 
-        main_message = await upload_to_main(
-            app,
-            message.chat.id,
-            message.id
+        # Step 1: Main Channel.
+        main_message = await client.copy_message(
+            chat_id=MAIN_CHANNEL_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.id
         )
 
-    except RPCError as error:
-
-        logger.exception(
-            "Main Store upload failed: %s",
-            error
+        await status_message.edit_text(
+            "✅ Main Channel upload complete.\n"
+            "⏳ Uploading to Backup Channel..."
         )
 
-        await status.edit_text(
-            "❌ Main Store වෙත වීඩියෝව යැවීමට නොහැකි වුණා."
-        )
-
-        return
-
-    # STEP 2 - BACKUP STORE
-
-    await status.edit_text(
-
-        "✅ Main Store සාර්ථකයි.\n\n"
-        "⏳ Backup Store වෙත යවමින්..."
-
-    )
-
-    backup_message = None
-
-    try:
-
-        backup_message = await upload_to_backup(
-            app,
-            message.chat.id,
-            message.id
-        )
-
-    except RPCError as error:
-
-        logger.error(
-            "Backup Store upload failed: %s",
-            error
-        )
-
-    # STEP 3 - MONGODB
-
-    try:
-
-        file_id = await save_file(
-
-            file_name,
-
-            main_message.id,
-
-            backup_message.id if backup_message else None,
-
-            video_info["file_size"]
-
-        )
-
-    except Exception as error:
-
-        logger.exception(
-            "MongoDB write failed: %s",
-            error
-        )
-
-        await status.edit_text(
-
-            "⚠️ වීඩියෝව Telegram Store තුළ ගබඩා කළා.\n"
-            "නමුත් MongoDB එකට තොරතුරු ඇතුළත් කිරීමට නොහැකි වුණා.\n\n"
-            "පරිපාලක පරීක්ෂාවක් අවශ්‍යයි."
-
-        )
-
-        return
-
-    # STEP 4 - GENERATE LINK
-
-    link = await generate_link(file_id)
-
-    if backup_message:
-
-        backup_status = "🟢 Backup Store: සාර්ථකයි"
-
-    else:
-
-        backup_status = "⚠️ Backup Store: අසාර්ථකයි"
-
-    await status.edit_text(
-
-        "🎉 වීඩියෝව ගබඩා කිරීම අවසන්!\n\n"
-
-        f"📁 ගොනුව: `{file_name}`\n\n"
-
-        "🟢 Main Store: සාර්ථකයි\n"
-
-        f"{backup_status}\n"
-
-        "🟢 MongoDB: සාර්ථකයි\n\n"
-
-        "🔗 ඔබගේ වීඩියෝ සබැඳිය:\n"
-
-        f"{link}",
-
-        disable_web_page_preview=True
-
-    )
-
-
-# -------------------------
-# STATISTICS
-# -------------------------
-
-@app.on_message(
-    filters.private & filters.command("stats")
-)
-async def stats_handler(client, message):
-
-    if not message.from_user or not is_admin(
-        message.from_user.id
-    ):
-        return
-
-    try:
-
-        total = await get_total_files()
-
-        await message.reply_text(
-
-            "📊 File Store Statistics\n\n"
-
-            f"📁 Total Videos: {total}"
-
-        )
-
-    except Exception as error:
-
-        logger.exception(
-            "Statistics error: %s",
-            error
-        )
-
-        await message.reply_text(
-            "MongoDB වෙතින් සංඛ්‍යාලේඛන ලබාගැනීමට නොහැකි වුණා."
-        )
-
-
-# -------------------------
-# REPAIR BACKUP
-# -------------------------
-
-@app.on_message(
-    filters.private & filters.command("repair")
-)
-async def repair_handler(client, message):
-
-    if not message.from_user or not is_admin(
-        message.from_user.id
-    ):
-        return
-
-    if len(message.command) != 2:
-
-        await message.reply_text(
-            "භාවිතය: /repair FILE_ID"
-        )
-
-        return
-
-    file_id = message.command[1]
-
-    if not valid_file_id(file_id):
-
-        await message.reply_text(
-            "වලංගු File ID එකක් ලබාදෙන්න."
-        )
-
-        return
-
-    data = await get_file(file_id)
-
-    if not data:
-
-        await message.reply_text(
-            "ගොනුව සොයාගැනීමට නොහැකියි."
-        )
-
-        return
-
-    if data.get("backup_message_id"):
-
-        await message.reply_text(
-            "මෙම ගොනුවට Backup පිටපතක් දැනටමත් තිබෙනවා."
-        )
-
-        return
-
-    try:
-
-        copied = await app.copy_message(
-
+        # Step 2: Backup Channel.
+        backup_message = await client.copy_message(
             chat_id=BACKUP_CHANNEL_ID,
-
-            from_chat_id=MAIN_CHANNEL_ID,
-
-            message_id=int(data["main_message_id"])
-
+            from_chat_id=message.chat.id,
+            message_id=message.id
         )
 
-        await update_file(file_id, {
-
-            "file_name": data["file_name"],
-
-            "main_message_id": data["main_message_id"],
-
-            "backup_message_id": copied.id,
-
-            "file_size": data.get("file_size")
-
-        })
-
-        await message.reply_text(
-            "✅ Backup පිටපත සාර්ථකව සකස් කළා."
+        # Step 3: Encrypt message IDs.
+        token = encrypt_file_ids(
+            main_message.id,
+            backup_message.id
         )
 
-    except Exception as error:
-
-        logger.exception(
-            "Backup repair failed: %s",
-            error
+        # Step 4: Generate deep link.
+        file_link = (
+            f"https://t.me/{BOT_USERNAME}?start={token}"
         )
 
-        await message.reply_text(
-            "❌ Backup පිටපත සකස් කිරීමට නොහැකි වුණා."
+        stats["uploads"] += 1
+
+        await status_message.edit_text(
+            "🎉 File uploaded successfully!\n\n"
+            f"📁 File: {filename}\n\n"
+            "🔐 Encrypted file link:\n"
+            f"{file_link}\n\n"
+            "📦 Main Channel: Stored\n"
+            "💾 Backup Channel: Stored",
+            disable_web_page_preview=True
+        )
+
+        logger.info(
+            f"File uploaded: {filename} | "
+            f"Main ID: {main_message.id} | "
+            f"Backup ID: {backup_message.id}"
+        )
+
+    except Exception as e:
+
+        logger.exception("Upload failed")
+
+        # Remove partial Main Channel upload if possible.
+        if main_message is not None:
+
+            try:
+
+                await client.delete_messages(
+                    MAIN_CHANNEL_ID,
+                    main_message.id
+                )
+
+            except Exception as cleanup_error:
+
+                logger.error(
+                    f"Partial upload cleanup failed: {cleanup_error}"
+                )
+
+        stats["failed"] += 1
+
+        await status_message.edit_text(
+            "❌ Upload failed.\n\n"
+            f"Error: {str(e)[:500]}"
         )
 
 
-# -------------------------
-# DELETE VIDEO
-# -------------------------
+# ============================================================
+# ADMIN STATS
+# ============================================================
 
 @app.on_message(
-    filters.private & filters.command("delete")
+    filters.private &
+    filters.command("stats")
 )
-async def delete_handler(client, message):
+async def stats_command(client, message):
 
-    if not message.from_user or not is_admin(
-        message.from_user.id
-    ):
+    if not message.from_user or not is_admin(message.from_user.id):
         return
 
-    if len(message.command) != 2:
-
-        await message.reply_text(
-            "භාවිතය: /delete FILE_ID"
-        )
-
-        return
-
-    file_id = message.command[1]
-
-    if not valid_file_id(file_id):
-
-        await message.reply_text(
-            "වලංගු File ID එකක් ලබාදෙන්න."
-        )
-
-        return
-
-    data = await get_file(file_id)
-
-    if not data:
-
-        await message.reply_text(
-            "ගොනුව සොයාගැනීමට නොහැකියි."
-        )
-
-        return
-
-    await delete_video(
-        app,
-        data
+    await message.reply_text(
+        "📊 BOT STATISTICS\n\n"
+        f"📤 Successful uploads: {stats['uploads']}\n"
+        f"📥 Successful downloads: {stats['downloads']}\n"
+        f"❌ Failed operations: {stats['failed']}\n"
+        f"👥 Unique downloaders this session: {len(user_downloads)}\n\n"
+        "ℹ️ Statistics reset when the bot restarts."
     )
 
-    try:
 
-        deleted = await delete_file(file_id)
+# ============================================================
+# HELP COMMAND
+# ============================================================
 
-        if deleted:
+@app.on_message(
+    filters.private &
+    filters.command("help")
+)
+async def help_command(client, message):
 
-            await message.reply_text(
-                "✅ ගොනුව සහ එහි MongoDB තොරතුරු ඉවත් කළා."
-            )
+    text = (
+        "📚 FILE STORE BOT HELP\n\n"
+        "Users:\n"
+        "• Open a valid file link to receive a file.\n"
+        "• Join the required channel if prompted.\n\n"
+        "Admins:\n"
+        "• Send MP4 or MKV files to upload.\n"
+        "• Use /stats to view session statistics."
+    )
 
-        else:
-
-            await message.reply_text(
-                "⚠️ MongoDB තොරතුරු ඉවත් කිරීම තහවුරු කළ නොහැකියි."
-            )
-
-    except Exception as error:
-
-        logger.exception(
-            "MongoDB delete failed: %s",
-            error
-        )
-
-        await message.reply_text(
-            "ගොනු පිටපත් ඉවත් කළා. "
-            "නමුත් MongoDB තොරතුරු ඉවත් කිරීමට නොහැකි වුණා."
-        )
+    await message.reply_text(text)
 
 
-# -------------------------
-# MAIN APPLICATION
-# -------------------------
+# ============================================================
+# MAIN
+# ============================================================
 
 async def main():
 
+    global BOT_USERNAME
+
+    logger.info("Starting File Store Bot...")
+
+    await app.start()
+
+    me = await app.get_me()
+
+    BOT_USERNAME = me.username
+
     logger.info(
-        "Video Store Bot is starting..."
+        f"Bot started successfully: @{BOT_USERNAME}"
     )
 
-    await connect_database()
+    logger.info("Database: Disabled")
+    logger.info("Encryption: AES-256-GCM")
+    logger.info("Storage: Telegram Main + Backup Channels")
 
-    started = False
+    await idle()
 
-    try:
+    await app.stop()
 
-        await app.start()
-
-        started = True
-
-        logger.info(
-            "Video Store Bot started successfully!"
-        )
-
-        await idle()
-
-    finally:
-
-        if started:
-
-            await app.stop()
-
-        await close_database()
-
-        logger.info(
-            "Video Store Bot stopped."
-        )
+    logger.info("Bot stopped.")
 
 
 if __name__ == "__main__":
